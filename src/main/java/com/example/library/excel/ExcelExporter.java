@@ -1,0 +1,264 @@
+package com.example.library.excel;
+
+import com.example.library.exception.NotFoundException;
+import org.apache.poi.ss.usermodel.*;
+import org.apache.poi.xssf.usermodel.XSSFWorkbook;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.lang.reflect.Field;
+import java.util.List;
+import java.util.logging.Logger;
+
+public class ExcelExporter {
+    private static final Logger logger = Logger.getLogger(ExcelExporter.class.getName());
+
+    public static <T> ByteArrayOutputStream exportToExcel(List<T> data, InputStream templateStream) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+        try (Workbook workbook = new XSSFWorkbook()) {
+
+            Sheet sheet = workbook.createSheet("Books");
+
+            if (data == null || data.isEmpty()) {
+                logger.warning("Data is empty, creating empty sheet");
+                workbook.write(out);
+                out.flush();
+                return out;
+            }
+
+            try {
+                Class<?> clazz = data.get(0).getClass();
+                Field[] fields = clazz.getDeclaredFields();
+
+                if (fields.length == 0) {
+                    logger.warning("No fields found in class: " + clazz.getName());
+                    workbook.write(out);
+                    out.flush();
+                    return out;
+                }
+
+                createHeaderRow(sheet, workbook, fields);
+
+                createDataRows(sheet, data, fields);
+
+                autoSizeColumns(sheet, fields);
+
+                workbook.write(out);
+                out.flush();
+                return out;
+
+            } catch (Exception e) {
+                logger.severe("Unexpected error during Excel export: " + e.getMessage());
+                throw new NotFoundException("Export Excel failed: " + e.getMessage());
+            }
+
+        } catch (Exception e) {
+            logger.severe("Failed to create Excel workbook: " + e.getMessage());
+            throw new NotFoundException("Failed to create Excel workbook");
+        }
+    }
+
+    private static void createHeaderRow(Sheet sheet, Workbook workbook, Field[] fields) {
+        try {
+            Row headerRow = sheet.createRow(0);
+            CellStyle headerStyle = createHeaderStyle(workbook);
+
+            for (Field field : fields) {
+                field.setAccessible(true);
+
+                if (field.isAnnotationPresent(ExcelColumn.class)) {
+                    try {
+                        ExcelColumn column = field.getAnnotation(ExcelColumn.class);
+                        Cell cell = headerRow.createCell(column.col());
+                        cell.setCellValue(column.title());
+                        cell.setCellStyle(headerStyle);
+                    } catch (Exception e) {
+                        logger.warning("Error creating header for field: " + field.getName());
+                    }
+                }
+            }
+        } catch (Exception e) {
+            logger.severe("Error creating header row: " + e.getMessage());
+            throw new NotFoundException("Error creating header row");
+        }
+    }
+
+    private static CellStyle createHeaderStyle(Workbook workbook) {
+        CellStyle style = workbook.createCellStyle();
+        Font font = workbook.createFont();
+        font.setBold(true);
+        style.setFont(font);
+        return style;
+    }
+
+    private static <T> void createDataRows(Sheet sheet, List<T> data, Field[] fields) {
+        try {
+            int rowIndex = 1;
+            for (T item : data) {
+                try {
+                    Row row = sheet.createRow(rowIndex++);
+                    createRowData(row, item, fields);
+                } catch (Exception e) {
+                    logger.warning("Error creating row for item at index " + (rowIndex - 1) + ": " + e.getMessage());
+                }
+            }
+        } catch (Exception e) {
+            logger.severe("Error creating data rows: " + e.getMessage());
+            throw new NotFoundException("Error creating data rows");
+        }
+    }
+
+    private static <T> void createRowData(Row row, T item, Field[] fields) throws IllegalAccessException {
+        for (Field field : fields) {
+            field.setAccessible(true);
+
+            if (field.isAnnotationPresent(ExcelColumn.class)) {
+                try {
+                    ExcelColumn column = field.getAnnotation(ExcelColumn.class);
+                    Cell cell = row.createCell(column.col());
+
+                    Object value = field.get(item);
+                    if (value != null) {
+                        setCellValue(cell, value, column.type());
+                    } else {
+                        cell.setCellValue("");
+                    }
+                } catch (Exception e) {
+                    logger.warning("Error setting cell value for field: " + field.getName() + ", " + e.getMessage());
+                    row.getCell(field.getAnnotation(ExcelColumn.class).col()).setCellValue("");
+                }
+            }
+        }
+    }
+
+    private static void autoSizeColumns(Sheet sheet, Field[] fields) {
+        try {
+            int maxCol = 0;
+            for (Field field : fields) {
+                if (field.isAnnotationPresent(ExcelColumn.class)) {
+                    ExcelColumn column = field.getAnnotation(ExcelColumn.class);
+                    maxCol = Math.max(maxCol, column.col());
+                }
+            }
+
+            for (int i = 0; i <= maxCol; i++) {
+                try {
+                    sheet.autoSizeColumn(i);
+                } catch (Exception e) {
+                    logger.warning("Error auto-sizing column " + i);
+                }
+            }
+        } catch (Exception e) {
+            logger.warning("Error auto-sizing columns: " + e.getMessage());
+        }
+    }
+
+    private static void setCellValue(Cell cell, Object value, ColCellType type) {
+        if (value == null) {
+            cell.setCellValue("");
+            return;
+        }
+
+        try {
+            switch (type) {
+                case _INTEGER:
+                    if (value instanceof Number) {
+                        cell.setCellValue(((Number) value).doubleValue());
+                    } else {
+                        try {
+                            cell.setCellValue(Long.parseLong(value.toString()));
+                        } catch (NumberFormatException e) {
+                            cell.setCellValue(value.toString());
+                        }
+                    }
+                    break;
+                case _DOLLARS:
+                case _DOUBLE:
+                    if (value instanceof Number) {
+                        cell.setCellValue(((Number) value).doubleValue());
+                    } else {
+                        try {
+                            cell.setCellValue(Double.parseDouble(value.toString()));
+                        } catch (NumberFormatException e) {
+                            cell.setCellValue(value.toString());
+                        }
+                    }
+                    break;
+                default:
+                    cell.setCellValue(value.toString());
+            }
+        } catch (Exception e) {
+            logger.warning("Error setting cell value: " + e.getMessage() + ", setting as string");
+            try {
+                cell.setCellValue(value.toString());
+            } catch (Exception fallbackError) {
+                logger.warning("Error setting cell value as string, leaving empty");
+                cell.setCellValue("");
+            }
+        }
+    }
+
+    public static <T> ByteArrayOutputStream exportStreaming(
+            Iterable<List<T>> pages,
+            Class<T> clazz,
+            String sheetBaseName,
+            int maxRowsPerSheet
+    ) {
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+
+        try (Workbook workbook = new XSSFWorkbook()) {
+
+            Field[] fields = clazz.getDeclaredFields();
+
+            Sheet sheet = workbook.createSheet(sheetBaseName);
+            createHeaderRow(sheet, workbook, fields);
+
+            int sheetIndex = 1;
+            int currentRow = 1;
+
+            for (List<T> page : pages) {
+
+                for (T item : page) {
+
+                    if (currentRow > maxRowsPerSheet) {
+
+                        sheet = workbook.createSheet(sheetBaseName + "_" + (++sheetIndex));
+                        createHeaderRow(sheet, workbook, fields);
+
+                        currentRow = 1;
+                    }
+
+                    Row row = sheet.createRow(currentRow++);
+
+                    for (Field field : fields) {
+
+                        field.setAccessible(true);
+
+                        if (field.isAnnotationPresent(ExcelColumn.class)) {
+                            ExcelColumn column = field.getAnnotation(ExcelColumn.class);
+
+                            Cell cell = row.createCell(column.col());
+
+                            Object value = field.get(item);
+
+                            if (value != null) {
+                                setCellValue(cell, value, column.type());
+                            } else {
+                                cell.setCellValue("");
+                            }
+                        }
+                    }
+                }
+            }
+
+            workbook.write(out);
+            out.flush();
+            return out;
+
+        } catch (Exception e) {
+            throw new NotFoundException("Export Excel failed: " + e.getMessage());
+        }
+    }
+}
